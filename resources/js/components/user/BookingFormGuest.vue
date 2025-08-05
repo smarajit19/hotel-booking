@@ -1,0 +1,557 @@
+<script setup>
+import { ref, computed, onMounted } from "vue";
+import { useRoute, useRouter } from "vue-router";
+import axios from "axios";
+
+import { loadStripe } from "@stripe/stripe-js";
+const stripePromise = loadStripe(
+  "pk_test_51K3mDVSHGH42u9oKQLmFHnlGlCF1v9VVIJJT7TrltQC3w1XX49bAUA9qJzn3yy5qhTysaPLBM8ZmzDuJ3TWPxA6q00vkvYkS0c"
+);
+
+/* -------------------------------------------------
+   BASIC STATE
+------------------------------------------------- */
+const route = useRoute();
+const router = useRouter();
+const propertyId = Number(route.params.id); // /hotels/:id/book
+
+// wizard steps
+const STEP_EMAIL = 1;
+const STEP_LOGIN = 2;
+const STEP_OTP = 3;
+const STEP_BOOKING = 4;
+
+const step = ref(STEP_EMAIL); // start at e‑mail input
+const loading = ref(false);
+const errorMsg = ref("");
+const successMsg = ref("");
+
+const email = ref("");
+const otp = ref("");
+const guestToken = ref(null); // returned by /check‑email
+const isLoggedIn = ref(false); // true ⇢ calling /bookings
+const isGuestFlow = computed(() => isLoggedIn.value);
+
+/* -------------------------------------------------
+   BOOKING FORM STATE
+------------------------------------------------- */
+const form = ref({
+  name: "",
+  phone: "",
+  bed_type: "",
+  check_in: "",
+  check_out: "",
+  guests: 1,
+  room_id: null,
+  rooms: [
+    {
+      bed_type: "",
+      quantity: 1,
+    },
+  ],
+});
+
+const availableRooms = ref([]);
+const roomCheckPerformed = ref(false);
+
+/* -------------------------------------------------
+   1) CHECK E‑MAIL
+------------------------------------------------- */
+async function checkEmail() {
+  loading.value = true;
+  errorMsg.value = "";
+
+  try {
+    console.log("📧 Checking email:", email.value);
+
+    const { data } = await axios.post("/check-email", { email: email.value });
+
+    console.log("📩 checkEmail response:", JSON.stringify(data, null, 2));
+
+    /*  data = { exists: bool, message, guest_token? } */
+    if (data.exists) {
+      console.log("🔐 User exists, must log in.");
+
+      // ✅ Save email and redirect route for after login
+      localStorage.setItem("loginRedirectEmail", email.value);
+      localStorage.setItem(
+        "postLoginRedirect",
+        window.location.pathname + window.location.search
+      );
+
+      step.value = STEP_LOGIN; // user must log‑in
+    } else {
+      console.log("👤 Guest user – OTP required:", data.guest_token);
+      guestToken.value = data.guest_token;
+      step.value = STEP_OTP; // first‑time guest → verify
+    }
+  } catch (err) {
+    console.error("❌ checkEmail error:", err.response?.data || err);
+    errorMsg.value = err.response?.data?.message ?? "Could not check e‑mail.";
+  } finally {
+    loading.value = false;
+  }
+}
+
+/* -------------------------------------------------
+   2) (LOGIN prompt handled in template)           */
+/* -------------------------------------------------
+   3) VERIFY OTP  (guest flow)
+------------------------------------------------- */
+async function verifyOtp() {
+  loading.value = true;
+  errorMsg.value = "";
+
+  try {
+    console.log(
+      "🔑 Verifying OTP for:",
+      email.value,
+      " with token:",
+      otp.value
+    );
+
+    const { data } = await axios.post(
+      "/verify-otp",
+      {
+        email: email.value,
+        otp_token: otp.value,
+      },
+      {
+        headers: {
+          Accept: "application/json",
+        },
+      }
+    );
+
+    console.log("✅ OTP verified – Response:", JSON.stringify(data, null, 2));
+
+    // 🔐 Store token in localStorage
+    // After successful OTP verification
+    localStorage.setItem("auth_token", data.token); // already present
+    localStorage.setItem("guest_token", otp.value); // add this
+    localStorage.setItem("guest_email", email.value); // add this
+    axios.defaults.headers.common["Authorization"] = `Bearer ${data.token}`;
+
+    isLoggedIn.value = true;
+    step.value = STEP_BOOKING;
+
+      // ✅ Trigger UserHeader to update
+    window.syncHeader?.();
+  } catch (err) {
+    console.error("❌ OTP verification error:", err.response?.data || err);
+    errorMsg.value = err.response?.data?.message ?? "OTP verification failed.";
+  } finally {
+    loading.value = false;
+  }
+}
+
+/* -------------------------------------------------
+   4) SUBMIT BOOKING
+------------------------------------------------- */
+async function submitBooking() {
+  errorMsg.value = "";
+  successMsg.value = "";
+  console.log(form.value.rooms, ">>>>");
+
+  if (!form.value.rooms.length) {
+    errorMsg.value = "Please add at least one room type.";
+    return;
+  }
+
+  for (const [i, room] of form.value.rooms.entries()) {
+    if (!room.bed_type || !room.quantity || room.quantity < 1) {
+      errorMsg.value = `Room ${i + 1} is incomplete or has invalid quantity.`;
+      return;
+    }
+  }
+
+  // Prepare payload
+  const payload = {
+    check_in: form.value.check_in,
+    check_out: form.value.check_out,
+    email: email.value,
+    guest_token: String(localStorage.getItem("guest_token")),
+    first_name: form.value.first_name,
+    last_name: form.value.last_name,
+    phone: form.value.phone,
+    rooms: form.value.rooms.map((room) => ({
+      bed_type: room.bed_type,
+      quantity: room.quantity,
+    })),
+    // ✅ Add hotel data
+    hotel_name: route.query.name,
+    hotel_address: route.query.address,
+    hotel_lat: route.query.lat,
+    hotel_lon: route.query.lon,
+  };
+
+  try {
+    loading.value = true;
+
+    await axios.post("/bookings/guest", payload);
+
+    localStorage.setItem("pendingBooking", JSON.stringify(payload));
+
+    router.push("/booking-success");
+  } catch (err) {
+    console.error(err);
+    errorMsg.value = "Booking submission failed.";
+  } finally {
+    loading.value = false;
+  }
+}
+
+/* -------------------------------------------------
+   ON MOUNT — detect auth (registered user)
+------------------------------------------------- */
+onMounted(async () => {
+  try {
+    console.log(STEP_BOOKING,'>>>>')
+    const { data } = await axios.get("/user");
+    if (data && data.id) {
+      isLoggedIn.value = true;
+      step.value = STEP_BOOKING;
+      email.value = data.email;
+      return;
+    }
+  } catch {
+    // Not a logged-in user
+  }
+
+  // Guest flow fallback
+  const storedToken = localStorage.getItem("guest_token");
+  const storedEmail = localStorage.getItem("guest_email");
+  const authToken = localStorage.getItem("auth_token");
+
+  if (storedToken && storedEmail && authToken) {
+    guestToken.value = storedToken;
+    email.value = storedEmail;
+    axios.defaults.headers.common["Authorization"] = `Bearer ${authToken}`;
+    isLoggedIn.value = true;
+    step.value = STEP_BOOKING;
+  }
+});
+
+/* -------------------------------------------------
+   MISC
+------------------------------------------------- */
+function resetEmailFlow() {
+  step.value = STEP_EMAIL;
+  email.value = "";
+  otp.value = "";
+  guestToken.value = null;
+  errorMsg.value = "";
+}
+
+function logout() {
+  localStorage.removeItem("auth_token");
+  localStorage.removeItem("guest_token");
+  localStorage.removeItem("guest_email");
+  delete axios.defaults.headers.common["Authorization"];
+
+  isLoggedIn.value = false;
+  resetEmailFlow();
+
+  // 🔁 Force a reload to clean up memory state as well
+  router.replace({ path: "/hotels/" + propertyId + "/book" });
+}
+
+function addRoom() {
+  form.value.rooms.push({
+    bed_type: "",
+    guests: 1,
+  });
+}
+
+function removeRoom(index) {
+  form.value.rooms.splice(index, 1);
+}
+</script>
+
+<template>
+  <!-- Guest User Header -->
+  <header v-if="step === STEP_BOOKING && isGuestFlow" class="header-bar">
+    <div class="header-left">👋 Welcome, {{ email }}</div>
+    <button class="logout-btn" @click="logout">Logout</button>
+  </header>
+
+  <div class="booking-form-container">
+    <h2>Book Your Stay</h2>
+
+    <!-- ───────────────── STEP 1 ───────────────── -->
+    <form v-if="step === 1" @submit.prevent="checkEmail">
+      <div class="form-group">
+        <label>Email</label>
+        <input
+          v-model="email"
+          type="email"
+          required
+          placeholder="you@example.com"
+        />
+      </div>
+      <button class="submit-btn" :disabled="loading">
+        {{ loading ? "Checking…" : "Continue" }}
+      </button>
+      <p v-if="errorMsg" class="error-msg">{{ errorMsg }}</p>
+    </form>
+
+    <!-- ───────────────── STEP 2 ───────────────── -->
+    <div v-else-if="step === 2" class="login-prompt">
+      <p>
+        This e‑mail already exists. Please
+        <router-link to="/login">log in</router-link>.
+      </p>
+      <button class="submit-btn" @click="resetEmailFlow">
+        Use another e‑mail
+      </button>
+    </div>
+
+    <!-- ───────────────── STEP 3 ───────────────── -->
+    <form v-else-if="step === 3" @submit.prevent="verifyOtp">
+      <p>
+        We just created a guest profile for <strong>{{ email }}</strong
+        >.<br />
+        Enter the OTP you received (simulated).
+      </p>
+
+      <div class="form-group">
+        <label>OTP</label>
+        <input v-model="otp" required placeholder="123456" />
+      </div>
+
+      <button class="submit-btn" :disabled="loading">
+        {{ loading ? "Verifying…" : "Verify OTP" }}
+      </button>
+      <p v-if="errorMsg" class="error-msg">{{ errorMsg }}</p>
+    </form>
+
+    <!-- ───────────────── STEP 4 ───────────────── -->
+    <form v-else @submit.prevent="submitBooking" class="booking-form">
+      <!-- Guest extra fields -->
+      <template v-if="isGuestFlow">
+        <div class="form-row">
+          <div class="form-group">
+            <label>First Name</label>
+            <input
+              v-model="form.first_name"
+              required
+              placeholder="First name"
+            />
+          </div>
+          <div class="form-group">
+            <label>Last Name</label>
+            <input v-model="form.last_name" required placeholder="Last name" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Phone</label>
+          <input v-model="form.phone" required placeholder="+1234567890" />
+        </div>
+        <div class="form-group">
+          <label>Address</label>
+          <textarea
+            v-model="form.address"
+            required
+            placeholder="Address"
+          ></textarea>
+        </div>
+      </template>
+
+      <!-- Bed type / dates / guests -->
+      <div v-for="(room, index) in form.rooms" :key="index" class="form-row">
+        <div class="form-group">
+          <label>Bed Type</label>
+          <select v-model="room.bed_type" required>
+            <option disabled value="">Select</option>
+            <option value="SG">Single</option>
+            <option value="DB">Double</option>
+            <option value="DX">Delux</option>
+            <option value="KC">Kitchen</option>
+            <option value="DR">Dormetory</option>
+          </select>
+        </div>
+
+        <div class="form-group">
+          <label>No Of Room</label>
+          <input
+            type="number"
+            v-model.number="room.quantity"
+            min="1"
+            required
+          />
+        </div>
+
+        <!-- Action buttons -->
+        <div class="form-group" style="align-self: end">
+          <button
+            v-if="index === form.rooms.length - 1"
+            @click="addRoom"
+            type="button"
+            class="add-button"
+          >
+            +
+          </button>
+          <button
+            v-if="form.rooms.length > 1"
+            @click="removeRoom(index)"
+            type="button"
+            class="remove-button"
+          >
+            −
+          </button>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label>Check‑in</label>
+          <input type="date" v-model="form.check_in" required />
+        </div>
+        <div class="form-group">
+          <label>Check‑out</label>
+          <input type="date" v-model="form.check_out" required />
+        </div>
+      </div>
+
+      <!-- Confirm booking -->
+      <div class="form-group">
+        <button class="submit-btn" :disabled="loading">
+          {{ loading ? "Booking…" : "Confirm Booking" }}
+        </button>
+      </div>
+
+      <p v-if="errorMsg" class="error-msg">{{ errorMsg }}</p>
+      <p v-if="successMsg" class="success-msg">{{ successMsg }}</p>
+    </form>
+  </div>
+</template>
+
+<style scoped>
+/* same CSS you already had …  (kept intact) */
+.booking-form-container {
+  max-width: 600px;
+  margin: 40px auto;
+  background: #f9fafb;
+  padding: 30px;
+  border-radius: 12px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.06);
+  font-family: "Segoe UI", sans-serif;
+}
+h2 {
+  text-align: center;
+  color: #4f46e5;
+  margin-bottom: 20px;
+}
+.form-group {
+  margin-bottom: 16px;
+}
+label {
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: #374151;
+}
+input,
+textarea,
+select {
+  width: 100%;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid #d1d5db;
+  font-size: 1rem;
+  outline: none;
+}
+input:focus,
+select:focus {
+  border-color: #4f46e5;
+}
+.form-row {
+  display: flex;
+  gap: 16px;
+}
+.form-row .form-group {
+  flex: 1;
+}
+.submit-btn {
+  width: 100%;
+  background: #4f46e5;
+  color: #fff;
+  font-weight: 600;
+  padding: 12px;
+  border: none;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.3s;
+}
+.submit-btn:disabled {
+  background: #a5b4fc;
+  cursor: not-allowed;
+}
+.submit-btn:not(:disabled):hover {
+  background: #3730a3;
+}
+.error-msg {
+  color: #dc2626;
+  font-weight: bold;
+  margin-top: 12px;
+  text-align: center;
+}
+.success-msg {
+  color: #059669;
+  font-weight: bold;
+  margin-top: 12px;
+  text-align: center;
+}
+.login-prompt {
+  text-align: center;
+}
+
+.header-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #4f46e5;
+  color: #fff;
+  padding: 12px 20px;
+  border-radius: 10px;
+  margin-bottom: 20px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.1);
+}
+.logout-btn {
+  background: #ef4444;
+  border: none;
+  padding: 8px 16px;
+  color: #fff;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.3s;
+}
+.logout-btn:hover {
+  background: #b91c1c;
+}
+
+.add-button,
+.remove-button {
+  background-color: #007bff;
+  color: white;
+  border: none;
+  font-size: 18px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  cursor: pointer;
+  margin-left: 5px;
+}
+
+.remove-button {
+  background-color: #dc3545;
+}
+
+.add-button:hover {
+  background-color: #0069d9;
+}
+
+.remove-button:hover {
+  background-color: #c82333;
+}
+</style>
